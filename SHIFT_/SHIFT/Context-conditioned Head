@@ -1,0 +1,712 @@
+
+(
+set -eo pipefail
+
+export WORK="..."
+export SRC="."
+export BASE="...."
+
+ROOT="$SRC/ShiftingTime/experiments/scripts/CJzj_Complete_Experiments"
+PY="$WORK/conda_envs/panda/bin/python"
+
+export MODEL_ROOT="$ROOT"
+
+# Both follow-up experiments.
+# Use HEADS="free" to run only the first experiment.
+export HEADS="free context"
+
+unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH
+
+export PYTHONPATH="$ROOT:$SRC/ShiftingTime/krno:$SRC/ShiftingTime"
+export PYTHONNOUSERSITE=1
+export PYTHONUNBUFFERED=1
+export PYTHONFAULTHANDLER=1
+export OMP_NUM_THREADS=4
+
+ulimit -c 0
+
+cd "$ROOT"
+
+echo "========== GPU CHECK =========="
+
+"$PY" -c '
+import torch
+assert torch.cuda.is_available()
+assert torch.cuda.device_count() == 1
+print(torch.__version__)
+print(torch.cuda.get_device_name(0))
+'
+
+echo "========== PREPARING FOLLOW-UP EXPERIMENTS =========="
+
+"$PY" - <<'PYTHON'
+
+import os
+import re
+import ast
+import json
+import hashlib
+
+from pathlib import Path
+
+base = Path(os.environ["BASE"])
+work = Path(os.environ["WORK"])
+model_root = Path(os.environ["MODEL_ROOT"])
+
+original_script = base/"train_ambiguity.py"
+original_launcher = base/"stable_warp_launcher.py"
+
+assert original_script.is_file()
+assert original_launcher.is_file()
+
+def sha(path):
+
+    return hashlib.sha256(
+        Path(path).read_bytes()
+    ).hexdigest()
+
+
+old_protocol = json.loads(
+    (base/"stable_warp_protocol.json").read_text()
+)
+
+assert sha(original_script) == (
+    old_protocol["training_script_sha256"]
+)
+
+assert sha(original_launcher) == (
+    old_protocol["launcher_sha256"]
+)
+
+assert sha(model_root/"shift/warp.py") == (
+    old_protocol["original_warp_sha256"]
+)
+
+old_results = list(
+    (base/"runs").glob("*/*/result.json")
+)
+
+assert len(old_results) == 20
+
+print("ORIGINAL RESULTS VERIFIED:", len(old_results))
+
+source = original_script.read_text()
+
+
+# ==================================================
+# Input-conditioned variance head.
+#
+# Uses observed history and conditional mean.
+# Does not use oracle variances or future labels.
+# ==================================================
+
+context_code = '''
+
+class ContextVarianceHead(torch.nn.Module):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.net = torch.nn.Sequential(
+            torch.nn.Conv1d(5, 32, 1),
+            torch.nn.GELU(),
+            torch.nn.Conv1d(32, 1, 1)
+        )
+
+        torch.nn.init.zeros_(
+            self.net[-1].weight
+        )
+
+        torch.nn.init.constant_(
+            self.net[-1].bias,
+            -3.0
+        )
+
+        self.context_features = None
+
+    def set_history(self, x):
+
+        assert x.ndim == 3
+        assert x.shape[-1] == 2
+        assert x.shape[1] == 64
+
+        half = x.shape[1] // 2
+
+        first = x[:, :half].mean(dim=1)
+        second = x[:, half:].mean(dim=1)
+
+        self.context_features = torch.cat(
+            [first, second],
+            dim=-1
+        )
+
+    def forward(self, conditional_mean):
+
+        assert self.context_features is not None
+        assert conditional_mean.ndim == 3
+        assert conditional_mean.shape[1] == 1
+
+        b, _, h = conditional_mean.shape
+
+        assert self.context_features.shape == (
+            b, 4
+        )
+
+        context = (
+            self.context_features
+            .unsqueeze(-1)
+            .expand(-1, -1, h)
+        )
+
+        features = torch.cat(
+            [conditional_mean, context],
+            dim=1
+        )
+
+        return self.net(features)
+
+
+def context_head_pre_hook(model, args):
+
+    x = args[0]
+
+    model.logvar_head.set_history(x)
+
+
+'''
+
+for head in os.environ["HEADS"].split():
+
+    assert head in ("free", "context")
+
+    dst = work/(
+        "controlled_temporal_ambiguity_"
+        +head+"_head"
+    )
+
+    dst.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    for sub in ("runs", "logs"):
+
+        (dst/sub).mkdir(exist_ok=True)
+
+    # Share the immutable original data.
+    data_link = dst/"data"
+
+    if not data_link.exists():
+
+        data_link.symlink_to(
+            base/"data",
+            target_is_directory=True
+        )
+
+    assert data_link.resolve() == (
+        base/"data"
+    ).resolve()
+
+    # Native free head is already implemented
+    # in cjzj.controls.ControlledSHIFT.
+
+    script, count = re.subn(
+        r'variance_head\s*=\s*"paper"',
+        'variance_head="free"',
+        source
+    )
+
+    assert count == 1, count
+
+    script, count = re.subn(
+        r'"variance_head"\s*:\s*"paper"',
+        '"variance_head": "'+head+'"',
+        script
+    )
+
+    assert count == 1, count
+
+    if head == "context":
+
+        tree = ast.parse(script)
+
+        fn = next(
+            node for node in tree.body
+            if isinstance(
+                node, ast.FunctionDef
+            )
+            and node.name == "make_model"
+        )
+
+        returns = [
+            node for node in ast.walk(fn)
+            if isinstance(node, ast.Return)
+        ]
+
+        assert len(returns) == 1
+
+        ret = returns[0]
+
+        assert isinstance(
+            ret.value, ast.Name
+        )
+
+        assert ret.value.id == "model"
+
+        lines = script.splitlines(
+            keepends=True
+        )
+
+        injection = '''
+    model.logvar_head = (
+        ContextVarianceHead().to(DEVICE)
+    )
+
+    model.variance_head_kind = "context"
+
+    model.register_forward_pre_hook(
+        context_head_pre_hook
+    )
+
+'''
+
+        lines.insert(
+            ret.lineno-1,
+            injection
+        )
+
+        lines.insert(
+            fn.lineno-1,
+            context_code
+        )
+
+        script = "".join(lines)
+
+    # Validate syntax before writing.
+    ast.parse(script)
+
+    def preserve_or_write(path, content):
+
+        path = Path(path)
+
+        if path.exists():
+
+            assert path.read_bytes() == content, (
+                f"Existing source differs: {path}"
+            )
+
+        else:
+
+            path.write_bytes(content)
+
+    preserve_or_write(
+        dst/"train_ambiguity.py",
+        script.encode()
+    )
+
+    preserve_or_write(
+        dst/"stable_warp_launcher.py",
+        original_launcher.read_bytes()
+    )
+
+    protocol = {
+        "experiment":
+            "posthoc_variance_head_ablation",
+
+        "head": head,
+
+        "original_training_sha256":
+            sha(original_script),
+
+        "new_training_sha256":
+            sha(dst/"train_ambiguity.py"),
+
+        "stabilization_launcher_sha256":
+            sha(original_launcher),
+
+        "models_sha256":
+            sha(model_root/"shift/models.py"),
+
+        "controls_sha256":
+            sha(model_root/"cjzj/controls.py"),
+
+        "warp_sha256":
+            sha(model_root/"shift/warp.py"),
+
+        "data_protocol_sha256":
+            sha(base/"data/protocol.json"),
+
+        "seeds": [11,22,33,44,55],
+
+        "variants": [
+            "fixed",
+            "deterministic",
+            "random",
+            "full"
+        ],
+
+        "max_epochs": 50,
+
+        "k_train": 8,
+        "k_val": 16,
+        "k_test": 64,
+
+        "training_objective":
+            "joint_mixture_nll",
+
+        "oracle_supervision": False,
+
+        "same_data_split_as_paper_head": True,
+
+        "fresh_training": True
+    }
+
+    preserve_or_write(
+        dst/"head_ablation_protocol.json",
+        json.dumps(
+            protocol,
+            indent=2,
+            sort_keys=True
+        ).encode()
+    )
+
+    print("PREPARED:", head)
+    print("DIRECTORY:", dst)
+    print("DATA:", data_link.resolve())
+    print("SOURCE:", dst/"train_ambiguity.py")
+
+print("PREPARATION COMPLETE")
+print("ORIGINAL CHECKPOINTS UNCHANGED")
+
+PYTHON
+
+
+# ==================================================
+# Train all requested experiments first.
+# Resume automatically if interrupted.
+# ==================================================
+
+for HEAD in $HEADS; do
+
+    export AMB="$WORK/controlled_temporal_ambiguity_${HEAD}_head"
+
+    echo "=========================================="
+    echo "TRAINING HEAD: $HEAD"
+    echo "=========================================="
+
+    "$PY" -m py_compile \
+        "$AMB/train_ambiguity.py" \
+        "$AMB/stable_warp_launcher.py"
+
+    "$PY" -u "$AMB/stable_warp_launcher.py" train \
+        2>&1 | tee -a "$AMB/logs/training.log"
+
+    N=$(find "$AMB/runs" \
+        -name training_complete.json | wc -l)
+
+    echo "TRAINED: $N / 20"
+
+    test "$N" -eq 20
+
+done
+
+
+# ==================================================
+# Held-out evaluation.
+# ==================================================
+
+for HEAD in $HEADS; do
+
+    export AMB="$WORK/controlled_temporal_ambiguity_${HEAD}_head"
+
+    echo "=========================================="
+    echo "EVALUATING HEAD: $HEAD"
+    echo "=========================================="
+
+    "$PY" -u "$AMB/stable_warp_launcher.py" evaluate \
+        2>&1 | tee -a "$AMB/logs/evaluation.log"
+
+    N=$(find "$AMB/runs" \
+        -name result.json | wc -l)
+
+    echo "EVALUATED: $N / 20"
+
+    test "$N" -eq 20
+
+done
+
+
+# ==================================================
+# Compare all completed head variants.
+# ==================================================
+
+"$PY" - <<'PYTHON'
+
+import os
+import csv
+import json
+import statistics
+
+from pathlib import Path
+
+work = Path(os.environ["WORK"])
+
+directories = {
+    "paper":
+        work/"controlled_temporal_ambiguity",
+
+    "free":
+        work/"controlled_temporal_ambiguity_free_head",
+
+    "context":
+        work/"controlled_temporal_ambiguity_context_head"
+}
+
+overall = []
+effects = []
+runs = []
+
+for head, root in directories.items():
+
+    if not (root/"overall_summary.csv").exists():
+        continue
+
+    files = sorted(
+        (root/"runs").glob("*/*/result.json")
+    )
+
+    if len(files) != 20:
+
+        print(
+            "INCOMPLETE HEAD:", head,
+            len(files), "/20"
+        )
+
+        continue
+
+    with (root/"overall_summary.csv").open() as f:
+
+        for row in csv.DictReader(f):
+
+            assert int(row["n_seeds"]) == 5
+
+            overall.append({
+                "head": head,
+                **row
+            })
+
+    with (root/"source_effects.csv").open() as f:
+
+        for row in csv.DictReader(f):
+
+            effects.append({
+                "head": head,
+                **row
+            })
+
+    for path in files:
+
+        obj = json.loads(path.read_text())
+
+        row = next(
+            x for x in obj["groups"]
+            if x["group"] == -1
+        )
+
+        runs.append({
+            "head": head,
+            "parameters": obj["parameters"],
+            "best_epoch": obj["best_epoch"],
+            **row
+        })
+
+
+def write_csv(path, rows):
+
+    if not rows:
+        return
+
+    with path.open("w") as f:
+
+        w = csv.DictWriter(
+            f,
+            fieldnames=list(rows[0])
+        )
+
+        w.writeheader()
+        w.writerows(rows)
+
+
+out = work/"variance_head_comparison"
+
+out.mkdir(exist_ok=True)
+
+write_csv(
+    out/"overall_comparison.csv",
+    overall
+)
+
+write_csv(
+    out/"all_runs.csv",
+    runs
+)
+
+write_csv(
+    out/"all_source_effects.csv",
+    effects
+)
+
+print("\n========== HEAD COMPARISON ==========")
+
+metrics = [
+    "mse",
+    "joint_nll",
+    "marginal_nll",
+    "crps",
+    "calibration_error",
+    "u_temporal",
+    "u_value",
+    "u_total",
+    "temporal_variance_mae",
+    "value_variance_mae",
+    "total_variance_mae",
+    "offdiag_covariance_mae"
+]
+
+print(
+    "head,variant,"
+    +",".join(metrics)
+)
+
+for row in overall:
+
+    print(
+        row["head"],
+        row["variant"],
+        *[
+            f'{float(row[m+"_mean"]):.8g}'
+            for m in metrics
+        ],
+        sep=","
+    )
+
+print("\n========== SOURCE EFFECTS ==========")
+
+keys = [
+    "u_temporal_temporal_effect",
+    "u_temporal_value_effect",
+    "u_value_temporal_effect",
+    "u_value_value_effect"
+]
+
+print(
+    "head,variant,"
+    +",".join(keys)
+)
+
+for head in directories:
+
+    for variant in (
+        "fixed","deterministic",
+        "random","full"
+    ):
+
+        subset = [
+            r for r in effects
+            if r["head"] == head
+            and r["variant"] == variant
+        ]
+
+        if not subset:
+            continue
+
+        assert len(subset) == 5
+
+        print(
+            head,
+            variant,
+            *[
+                f'{statistics.mean(float(r[k]) for r in subset):.8g}'
+                for k in keys
+            ],
+            sep=","
+        )
+
+print("\n========== MATCHED-SEED COMPARISONS ==========")
+
+paired = []
+
+for head in directories:
+
+    for control in (
+        "fixed",
+        "deterministic",
+        "random"
+    ):
+
+        full = {
+            int(r["seed"]):r
+            for r in runs
+            if r["head"] == head
+            and r["variant"] == "full"
+        }
+
+        ctrl = {
+            int(r["seed"]):r
+            for r in runs
+            if r["head"] == head
+            and r["variant"] == control
+        }
+
+        if not full or not ctrl:
+            continue
+
+        assert set(full) == set(ctrl)
+
+        for metric in [
+            "mse",
+            "joint_nll",
+            "marginal_nll",
+            "crps",
+            "calibration_error",
+            "temporal_variance_mae",
+            "value_variance_mae",
+            "total_variance_mae",
+            "offdiag_covariance_mae"
+        ]:
+
+            differences = [
+                float(full[s][metric])
+                -float(ctrl[s][metric])
+                for s in sorted(full)
+            ]
+
+            row = {
+                "head": head,
+                "comparison": "full_vs_"+control,
+                "metric": metric,
+                "mean_difference":
+                    statistics.mean(differences),
+                "std_difference":
+                    statistics.stdev(differences),
+                "wins":
+                    sum(x<0 for x in differences),
+                "n_seeds": len(differences)
+            }
+
+            paired.append(row)
+
+            print(row)
+
+write_csv(
+    out/"paired_comparisons.csv",
+    paired
+)
+
+print("\nRESULTS DIRECTORY:", out)
+print("COMPLETED TRAINING RUNS:", len(runs))
+
+PYTHON
+
+)
