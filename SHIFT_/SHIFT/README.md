@@ -2,7 +2,7 @@
 
 **Source-code release for the SHIFT research manuscript.** SHIFT learns a history-conditioned distribution over *chronology-preserving* temporal reparameterizations, resamples an encoded history onto a uniform latent-time grid, and uses multi-scale spectral–temporal processing together with a Khatri–Rao neural operator (KRNO) to forecast future observations.
 
-> **Scope of this release.** This archive exposes model source, dataset interfaces, benchmark-protocol descriptions, controlled variants, and source-level tests. It deliberately includes **no** raw datasets, sensitive records, pretrained weights, training logs, or final benchmark scores. The supplied implementation was assembled and protocol-audited for source inspection; it is **not independently certified as the exact historical code/configuration used for each manuscript result**. See [reproduction status](docs/REPRODUCTION_STATUS.md). Source availability alone does not validate scientific claims or establish fair numerical comparisons.
+
 
 ## Start here: read the implementation
 
