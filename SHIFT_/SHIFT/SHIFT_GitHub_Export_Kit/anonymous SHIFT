@@ -1,0 +1,1205 @@
+
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import tempfile
+import zipfile
+
+from pathlib import Path
+
+
+# ============================================================
+# Arguments
+# ============================================================
+
+p = argparse.ArgumentParser(description=__doc__)
+
+p.add_argument(
+    "--work",
+    required=True,
+    type=Path,
+    help="Experiment workspace",
+)
+
+p.add_argument(
+    "--src",
+    required=True,
+    type=Path,
+    help="Source workspace",
+)
+
+p.add_argument(
+    "--output",
+    type=Path,
+    default=Path("SHIFT_anonymous_source.zip"),
+)
+
+p.add_argument(
+    "--identity-file",
+    required=True,
+    type=Path,
+    help="Private text file containing identifying terms",
+)
+
+p.add_argument(
+    "--reviewed",
+    type=Path,
+    default=None,
+    help="Optional private JSON mapping reviewed paths to SHA256 hashes",
+)
+
+p.add_argument(
+    "--include",
+    action="append",
+    default=[],
+    help="Explicit archive-relative path to an additional config or summary",
+)
+
+p.add_argument(
+    "--allow-missing-expected",
+    action="store_true",
+    help="Allow missing expected scripts after manual verification",
+)
+
+a = p.parse_args()
+
+work = a.work.expanduser().resolve()
+src = a.src.expanduser().resolve()
+output = a.output.expanduser().resolve()
+
+if not work.is_dir():
+    p.error("Experiment workspace does not exist.")
+
+if not src.is_dir():
+    p.error("Source workspace does not exist.")
+
+if output.exists():
+    p.error("Output already exists. Choose a new output filename.")
+
+output.parent.mkdir(parents=True, exist_ok=True)
+
+
+# ============================================================
+# Private anonymity configuration
+# ============================================================
+
+identity_file = a.identity_file.expanduser().resolve()
+
+if not identity_file.is_file():
+    p.error("Identity file does not exist.")
+
+identity_terms = [
+    line.strip()
+    for line in identity_file.read_text(
+        encoding="utf-8"
+    ).splitlines()
+    if line.strip() and not line.lstrip().startswith("#")
+]
+
+if not identity_terms:
+    p.error("Identity file must contain identifying terms.")
+
+if any(len(term) < 3 for term in identity_terms):
+    p.error("Identity terms must contain at least three characters.")
+
+identity_patterns = [
+    re.compile(re.escape(term), re.IGNORECASE)
+    for term in identity_terms
+]
+
+reviewed = {}
+
+if a.reviewed is not None:
+    reviewed_file = a.reviewed.expanduser().resolve()
+
+    reviewed = json.loads(
+        reviewed_file.read_text(encoding="utf-8")
+    )
+
+    if not isinstance(reviewed, dict):
+        p.error("Reviewed file must contain a JSON object.")
+
+    for path, digest in reviewed.items():
+        if not isinstance(path, str):
+            p.error("Invalid reviewed path.")
+
+        if not isinstance(digest, str):
+            p.error("Invalid reviewed SHA256.")
+
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            p.error("Invalid reviewed SHA256.")
+
+    reviewed = {
+        path: digest.lower()
+        for path, digest in reviewed.items()
+    }
+
+private_report = output.with_suffix(".private-review.json")
+
+private_files = {
+    identity_file,
+    private_report,
+    output,
+}
+
+if a.reviewed is not None:
+    private_files.add(a.reviewed.expanduser().resolve())
+
+explicit_include = set(a.include)
+
+
+# ============================================================
+# Source roots
+# ============================================================
+
+roots = [
+    (
+        work,
+        "experiments",
+    ),
+    (
+        src / "ShiftingTime",
+        "sources/ShiftingTime",
+    ),
+    (
+        src / "SHIFT_KRNO_Paper_Protocol_Only",
+        "sources/SHIFT_KRNO_Paper_Protocol_Only",
+    ),
+    (
+        src / "external" / "ShiftingTime",
+        "sources/external/ShiftingTime",
+    ),
+]
+
+
+# ============================================================
+# Excluded directories
+# ============================================================
+
+# IMPORTANT:
+# Do not prune data/ or datasets/ completely.
+# These directories may contain benchmark loaders,
+# preprocessing scripts, and missingness generators.
+
+prune = {
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    ".ipynb_checkpoints",
+    ".venv",
+    "venv",
+    "env",
+    "envs",
+    "conda_envs",
+    "site-packages",
+    "node_modules",
+    "wandb",
+    "tensorboard",
+    "checkpoints",
+    "ckpts",
+    "weights",
+    "runs",
+    "fast_runs",
+    "logs",
+    "outputs",
+    "results",
+    "raw",
+    "processed",
+    "review_data",
+    "reviewer_prepared_data",
+    "build",
+    "dist",
+    "cache",
+    "tmp",
+    "temp",
+}
+
+data_directories = {
+    "data",
+    "dataset",
+    "datasets",
+}
+
+
+# ============================================================
+# Allowed source extensions
+# ============================================================
+
+code_ext = {
+    ".py",
+    ".sh",
+    ".bash",
+    ".sbatch",
+    ".slurm",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".cu",
+    ".cuh",
+    ".m",
+    ".r",
+    ".jl",
+}
+
+config_names = {
+    "pyproject.toml",
+    "setup.cfg",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "environment.yml",
+    "environment.yaml",
+    "conda.yml",
+    "conda.yaml",
+    "Makefile",
+    "Dockerfile",
+    ".gitignore",
+}
+
+extra_ext = {
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".cfg",
+    ".ini",
+    ".csv",
+    ".txt",
+    ".md",
+}
+
+blocked_ext = {
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".bin",
+    ".npy",
+    ".npz",
+    ".pkl",
+    ".pickle",
+    ".h5",
+    ".hdf5",
+    ".mat",
+    ".parquet",
+    ".feather",
+    ".arrow",
+    ".log",
+    ".zip",
+    ".gz",
+    ".tar",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".pem",
+    ".key",
+    ".ipynb",
+}
+
+blocked_names = {
+    ".env",
+    ".netrc",
+    ".gitconfig",
+    "credentials.json",
+    "secrets.json",
+    "token.json",
+    "id_rsa",
+    "id_ed25519",
+}
+
+
+# ============================================================
+# Expected SHIFT experiment scripts
+# ============================================================
+
+expected = [
+    "activity_fast.py",
+    "mimic_fast.py",
+    "ushcn_fast.py",
+    "trajectory_fast.py",
+    "daily_objective_wrapper.py",
+    "weekly_objective_wrapper.py",
+    "weekly_training_wrapper.py",
+    "weekly_runtime.py",
+    "crypto_full_wrapper.py",
+    "crypto_full_runtime.py",
+    "traj_data_gen_reconstructed.py",
+    "mc_stability.py",
+    "mc_stability_resume.py",
+    "capacity_matched.py",
+    "factorial.py",
+    "calibration_robustness.py",
+    "run_paper_protocols.py",
+    "KRNO_PTG_mimic.py",
+    "KRNO_PTG_ushcn.py",
+    "run_models_traj_ptg.py",
+    "KRNO_PTG_crypto.py",
+    "KRNO_PTG_daily.py",
+    "KRNO_PTG.py",
+    "run_models_new_ptg.py",
+]
+
+
+# ============================================================
+# Benchmark protocol components
+# ============================================================
+
+# These names are indicators of source coverage.
+# Their presence does not certify protocol equivalence.
+
+protocol_components = {
+    "irregular_forecasting": [
+        "parse_datasets.py",
+        "evaluation.py",
+        "run_models_new.py",
+    ],
+    "mujoco": [
+        "run_mujoco.py",
+        "common_sde.py",
+        "mujoco.py",
+    ],
+    "crypto": [
+        "cryptos_data_gen.py",
+        "data_loader.py",
+        "KNF_eval_metrics.py",
+        "run_crypto_KRNO.sh",
+    ],
+    "trajectory": [
+        "data_loader.py",
+        "KNF_eval_metrics.py",
+        "traj_data_gen_reconstructed.py",
+    ],
+    "m4": [
+        "data_loader.py",
+        "KNF_eval_metrics.py",
+        "run_exp.py",
+    ],
+    "shallow_water": [
+        "train_script.py",
+        "post_process.py",
+        "metrics.py",
+    ],
+}
+
+
+# ============================================================
+# Anonymity and credential screening
+# ============================================================
+
+# Hard failures: these cannot be approved using --reviewed.
+
+secret_patterns = [
+    re.compile(
+        r"-----BEGIN "
+        r"(?:RSA |OPENSSH |EC |DSA |ENCRYPTED )?"
+        r"PRIVATE KEY-----",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ghp_|gho_|ghu_|ghs_|ghr_)"
+        r"[A-Za-z0-9]{20,}\b"
+    ),
+    re.compile(
+        r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    ),
+    re.compile(
+        r"\bhf_[A-Za-z0-9]{20,}\b"
+    ),
+    re.compile(
+        r"\bsk-[A-Za-z0-9_-]{20,}\b"
+    ),
+    re.compile(
+        r"\bAKIA[A-Z0-9]{16}\b"
+    ),
+    re.compile(
+        r"""(?im)^\s*(?:export\s+)?"""
+        r"""[A-Z_]*(?:API_KEY|ACCESS_TOKEN|SECRET_KEY|"""
+        r"""PASSWORD|PRIVATE_KEY)[A-Z_]*"""
+        r"""\s*=\s*["'][^"'\r\n]{8,}["']"""
+    ),
+]
+
+# Manual review: these patterns may also match legitimate
+# upstream references, licenses, or public documentation.
+
+review_patterns = {
+    "email_address": re.compile(
+        r"\b[A-Za-z0-9._%+-]+"
+        r"@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    ),
+    "absolute_user_path": re.compile(
+        r"/(?:home|scratch|users|Users|gpfs|lustre|"
+        r"work|project|projects)/[^\s\"'<>]+"
+    ),
+    "windows_user_path": re.compile(
+        r"[A-Za-z]:[\\/]Users[\\/]",
+        re.IGNORECASE,
+    ),
+    "external_url": re.compile(
+        r"https?://[^\s\"'<>]+",
+        re.IGNORECASE,
+    ),
+    "scheduler_identity": re.compile(
+        r"(?im)^\s*#SBATCH\s+"
+        r"(?:--account|--mail-user|--chdir|-A)"
+        r"(?:\s|=)"
+    ),
+    "tracking_service": re.compile(
+        r"\b(?:wandb\.init|WANDB_ENTITY|"
+        r"WANDB_API_KEY)\b",
+        re.IGNORECASE,
+    ),
+    "author_metadata": re.compile(
+        r"""(?im)^\s*(?:__author__|__email__|"""
+        r"""author_email|maintainer_email)\s*="""
+    ),
+    "remote_login": re.compile(
+        r"\b[A-Za-z0-9_.-]+@"
+        r"[A-Za-z0-9_.-]+:"
+    ),
+}
+
+
+def inspect_text(text, archive_path):
+    """Return hard failures and manual-review reasons."""
+
+    hard = []
+    review = []
+
+    combined = archive_path + "\n" + text
+
+    if any(
+        pattern.search(combined)
+        for pattern in identity_patterns
+    ):
+        hard.append("configured_identity_match")
+
+    if any(
+        pattern.search(combined)
+        for pattern in secret_patterns
+    ):
+        hard.append("possible_secret_or_private_key")
+
+    for name, pattern in review_patterns.items():
+        if pattern.search(combined):
+            review.append(name)
+
+    return sorted(set(hard)), sorted(set(review))
+
+
+# ============================================================
+# File selection
+# ============================================================
+
+def should_include(path, relative_path, archive_path):
+
+    name = path.name
+    low = name.lower()
+    suffix = path.suffix.lower()
+
+    if low in blocked_names:
+        return False
+
+    if low.startswith(".env"):
+        return False
+
+    if suffix in blocked_ext:
+        return False
+
+    if name.startswith(".") and name != ".gitignore":
+        return False
+
+    # Explicitly selected configurations and aggregate summaries.
+    # These always require SHA256-based manual approval.
+
+    if archive_path in explicit_include:
+        return suffix in extra_ext or suffix in code_ext
+
+    # Preserve benchmark Python loaders and preprocessing.
+    if suffix in code_ext:
+        return True
+
+    # Preserve upstream legal notices and license files.
+    if low.startswith(
+        ("license", "licence", "copying", "notice")
+    ):
+        return suffix in ("", ".md", ".txt", ".rst")
+
+    inside_data_directory = any(
+        part.lower() in data_directories
+        for part in relative_path.parts[:-1]
+    )
+
+    # Do not automatically export documentation or configuration
+    # files from actual dataset directories.
+    if inside_data_directory:
+        return False
+
+    if name in config_names:
+        return True
+
+    if low.startswith("readme"):
+        return suffix in ("", ".md", ".txt", ".rst")
+
+    return False
+
+
+# ============================================================
+# Collect original source files
+# ============================================================
+
+manifest = []
+accepted = []
+blocked = []
+missing_roots = []
+skipped = []
+seen = set()
+discovered_paths = set()
+
+MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
+def walk_error(error):
+    blocked.append({
+        "reason": "directory_read_error",
+        "error_type": type(error).__name__,
+    })
+
+
+for root, prefix in roots:
+
+    if not root.is_dir():
+        missing_roots.append(prefix)
+        continue
+
+    if root.is_symlink():
+        blocked.append({
+            "path": prefix,
+            "reason": "source_root_is_symlink",
+        })
+        continue
+
+    for base, dirs, files in os.walk(
+        root,
+        followlinks=False,
+        onerror=walk_error,
+    ):
+
+        dirs[:] = sorted(
+            d for d in dirs
+            if d.lower() not in prune
+            and not d.startswith(".")
+            and not d.lower().startswith((
+                "conda_env",
+                "venv-",
+                "venv_",
+                "checkpoint-",
+                "checkpoint_",
+            ))
+            and not (Path(base) / d).is_symlink()
+        )
+
+        for name in sorted(files):
+
+            path = Path(base) / name
+
+            if path.is_symlink():
+                continue
+
+            if not path.is_file():
+                continue
+
+            if path.resolve() in private_files:
+                continue
+
+            relative_path = path.relative_to(root)
+
+            archive_path = (
+                f"{prefix}/{relative_path.as_posix()}"
+            )
+
+            if archive_path in seen:
+                continue
+
+            seen.add(archive_path)
+
+            if not should_include(
+                path,
+                relative_path,
+                archive_path,
+            ):
+                continue
+
+            discovered_paths.add(archive_path)
+
+            try:
+                if path.stat().st_size > MAX_FILE_BYTES:
+                    blocked.append({
+                        "path": archive_path,
+                        "reason": "file_larger_than_10_MiB",
+                    })
+                    continue
+
+                content = path.read_bytes()
+
+                if len(content) > MAX_FILE_BYTES:
+                    blocked.append({
+                        "path": archive_path,
+                        "reason": "file_larger_than_10_MiB",
+                    })
+                    continue
+
+            except OSError as error:
+                blocked.append({
+                    "path": archive_path,
+                    "reason": type(error).__name__,
+                })
+                continue
+
+            if b"\0" in content:
+                blocked.append({
+                    "path": archive_path,
+                    "reason": "possible_binary_file",
+                })
+                continue
+
+            try:
+                text = content.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                blocked.append({
+                    "path": archive_path,
+                    "reason": "non_UTF8_text_requires_review",
+                })
+                continue
+
+            digest = hashlib.sha256(
+                content
+            ).hexdigest()
+
+            hard, review = inspect_text(
+                text,
+                archive_path,
+            )
+
+            # Never approve configured personal information
+            # or detected credentials.
+            if hard:
+                blocked.append({
+                    "path": archive_path,
+                    "sha256": digest,
+                    "reasons": hard,
+                    "approval_allowed": False,
+                })
+                continue
+
+            # Extra configuration and result files require
+            # explicit review even if no regex matches.
+            if archive_path in explicit_include:
+                review.append(
+                    "explicit_config_or_summary"
+                )
+
+            review = sorted(set(review))
+
+            if review:
+                if reviewed.get(archive_path) != digest:
+                    blocked.append({
+                        "path": archive_path,
+                        "sha256": digest,
+                        "reasons": review,
+                        "approval_allowed": True,
+                    })
+                    continue
+
+            accepted.append((
+                archive_path,
+                content,
+            ))
+
+            manifest.append({
+                "path": archive_path,
+                "bytes": len(content),
+                "sha256": digest,
+            })
+
+
+# ============================================================
+# Source completeness checks
+# ============================================================
+
+names = {
+    Path(entry["path"]).name
+    for entry in manifest
+}
+
+missing_expected = [
+    name for name in expected
+    if name not in names
+]
+
+missing_explicit = sorted(
+    explicit_include - discovered_paths
+)
+
+protocol_status = {}
+
+for group, filenames in protocol_components.items():
+
+    protocol_status[group] = {
+        "present": [
+            name for name in filenames
+            if name in names
+        ],
+        "missing": [
+            name for name in filenames
+            if name not in names
+        ],
+        "protocol_equivalence_verified": False,
+    }
+
+baseline_available = any(
+    entry["path"].startswith((
+        "sources/ShiftingTime/",
+        "sources/external/ShiftingTime/",
+    ))
+    for entry in manifest
+)
+
+if not baseline_available:
+    blocked.append({
+        "reason": "no_KRNO_baseline_source_collected",
+    })
+
+if not manifest:
+    blocked.append({
+        "reason": "no_source_files_collected",
+    })
+
+if missing_explicit:
+    blocked.append({
+        "reason": "explicitly_requested_files_not_found",
+        "paths": missing_explicit,
+    })
+
+if (
+    missing_expected
+    and not a.allow_missing_expected
+):
+    blocked.append({
+        "reason": "missing_expected_experiment_scripts",
+        "filenames": missing_expected,
+    })
+
+
+# ============================================================
+# Private review report
+# ============================================================
+
+# This file is written OUTSIDE the public archive.
+# Never upload it to the anonymous submission repository.
+
+private_data = {
+    "anonymous_export_ready": not bool(blocked),
+    "accepted_file_count": len(manifest),
+    "blocked_file_count": len(blocked),
+    "blocked_files": blocked,
+    "missing_expected_filenames": missing_expected,
+    "missing_source_roots": missing_roots,
+    "missing_explicit_files": missing_explicit,
+    "protocol_source_coverage": protocol_status,
+    "protocol_validation_performed": False,
+    "execution_provenance_verified": False,
+    "skipped": skipped,
+}
+
+private_report.write_text(
+    json.dumps(private_data, indent=2) + "\n",
+    encoding="utf-8",
+)
+
+try:
+    private_report.chmod(0o600)
+except OSError:
+    pass
+
+
+# ============================================================
+# Fail closed
+# ============================================================
+
+if blocked:
+
+    print("EXPORT BLOCKED.")
+    print("Anonymous ZIP was not created.")
+    print("Private review report:", private_report)
+    print("Blocked items:", len(blocked))
+    print("Missing expected scripts:", missing_expected)
+
+    raise SystemExit(2)
+
+
+# ============================================================
+# Public manifest
+# ============================================================
+
+# No usernames, absolute source paths, machine names,
+# account names, or author-specific execution metadata.
+
+public_manifest = {
+    "project": "SHIFT",
+    "purpose": "Anonymous supplementary source snapshot",
+    "source_snapshot_not_execution_attestation": True,
+    "source_files_modified_by_exporter": False,
+    "training_performed": False,
+    "evaluation_performed": False,
+    "protocol_validation_performed": False,
+    "execution_provenance_verified": False,
+
+    "baseline": {
+        "name": "KRNO",
+        "repository": (
+            "https://github.com/srinathdama/ShiftingTime"
+        ),
+    },
+
+    "protocol_components": {
+        "data_splits": "not_verified",
+        "preprocessing": "not_verified",
+        "normalization": "not_verified",
+        "observation_masks": "not_verified",
+        "forecast_horizons": "not_verified",
+        "evaluation_metrics": "not_verified",
+        "recursive_rollout": "not_verified",
+        "checkpoint_selection": "not_verified",
+        "seed_configuration": "not_verified",
+    },
+
+    "files": sorted(
+        manifest,
+        key=lambda entry: entry["path"],
+    ),
+}
+
+
+# ============================================================
+# Anonymous README
+# ============================================================
+
+readme = """# SHIFT: Anonymous Supplementary Code
+
+## Overview
+
+SHIFT investigates input-conditioned stochastic temporal
+reparameterization for neural operator forecasting.
+
+This archive contains available source snapshots for the
+forecasting benchmarks and supplementary experiments
+described in the manuscript.
+
+## Baseline
+
+The baseline implementation is based on:
+
+Shifting Time: Time-series Forecasting with
+Khatri-Rao Neural Operators (KRNO).
+
+https://github.com/srinathdama/ShiftingTime
+
+Original third-party licenses, copyright notices, and
+attributions are retained where included in the source.
+
+## Benchmark datasets
+
+The forecasting benchmarks include:
+
+- MIMIC-III
+- USHCN
+- Human Activity
+- MuJoCo
+- Crypto
+- Player Trajectory
+- M4
+- Shallow Water
+
+Raw datasets are not distributed with this archive.
+Users must obtain the datasets from their original
+sources and comply with the applicable access terms.
+
+## Experimental protocol
+
+The manuscript describes dataset-specific evaluation
+protocols, including data partitions, preprocessing,
+forecasting horizons, observation masks, and evaluation
+metrics.
+
+The archive preserves the available source implementations.
+The export procedure does not independently certify that
+these implementations reproduce the manuscript results
+or exactly match the KRNO evaluation protocols.
+
+## Supplementary experiments
+
+Available experiment scripts may include:
+
+- Main forecasting benchmarks
+- Temporal-geometry ablations
+- Objective-sensitivity experiments
+- Monte Carlo stability analyses
+- Capacity-matched comparisons
+- Factorial analyses
+- Probabilistic forecasting
+- Calibration robustness
+- Computational analyses
+
+The presence of an experiment script does not establish
+that the corresponding experiment completed.
+
+## Reproduction
+
+The scripts may require dataset-specific dependencies,
+preprocessed data, environment configuration, or existing
+checkpoints.
+
+Dataset paths and execution settings must be configured
+for the local environment.
+
+No training or evaluation was performed during export.
+
+## Source integrity
+
+SOURCE_MANIFEST.json records SHA-256 hashes of the
+exported source files.
+
+These hashes describe the exported snapshot and do not
+establish that the files are identical to the versions
+used during the original experiments.
+
+## Data and privacy
+
+Raw datasets, trained weights, private execution logs,
+and per-sample outputs are not intentionally distributed.
+
+Automated anonymity screening is not a guarantee of
+anonymity. Manual review is required before submission.
+"""
+
+
+gitignore = """__pycache__/
+*.pyc
+.env
+.env.*
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+*.pkl
+*.h5
+*.hdf5
+*.parquet
+*.log
+*.private-review.json
+identity_terms.txt
+reviewed_files.json
+checkpoints/
+weights/
+conda_envs/
+wandb/
+logs/
+"""
+
+
+# ============================================================
+# Check generated public metadata for identity terms
+# ============================================================
+
+generated = {
+    "SHIFT/SOURCE_MANIFEST.json": (
+        json.dumps(public_manifest, indent=2) + "\n"
+    ),
+    "SHIFT/README.md": readme,
+    "SHIFT/.gitignore": gitignore,
+}
+
+for archive_path, text in generated.items():
+
+    hard, _ = inspect_text(
+        text,
+        archive_path,
+    )
+
+    if hard:
+        private_data["anonymous_export_ready"] = False
+
+        private_data["blocked_files"].append({
+            "path": archive_path,
+            "reasons": hard,
+        })
+
+        private_data["blocked_file_count"] = len(
+            private_data["blocked_files"]
+        )
+
+        private_report.write_text(
+            json.dumps(private_data, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        raise SystemExit(
+            "Generated metadata failed anonymity screening."
+        )
+
+
+# ============================================================
+# Create ZIP atomically
+# ============================================================
+
+fd, temp_name = tempfile.mkstemp(
+    prefix=".shift_export_",
+    suffix=".zip",
+    dir=output.parent,
+)
+
+os.close(fd)
+
+temp_path = Path(temp_name)
+
+
+def write_zip_entry(z, name, content):
+    """Use neutral metadata instead of original timestamps."""
+
+    info = zipfile.ZipInfo(
+        filename=name,
+        date_time=(1980, 1, 1, 0, 0, 0),
+    )
+
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+
+    z.writestr(
+        info,
+        content,
+        compress_type=zipfile.ZIP_DEFLATED,
+        compresslevel=6,
+    )
+
+
+try:
+
+    with zipfile.ZipFile(temp_path, "w") as z:
+
+        for archive_path, content in sorted(
+            accepted,
+            key=lambda item: item[0],
+        ):
+            write_zip_entry(
+                z,
+                "SHIFT/" + archive_path,
+                content,
+            )
+
+        for archive_path, text in sorted(
+            generated.items()
+        ):
+            write_zip_entry(
+                z,
+                archive_path,
+                text.encode("utf-8"),
+            )
+
+    # Verify ZIP integrity and exported source hashes.
+    with zipfile.ZipFile(temp_path, "r") as z:
+
+        if z.testzip() is not None:
+            raise RuntimeError(
+                "ZIP integrity verification failed."
+            )
+
+        for entry in manifest:
+
+            content = z.read(
+                "SHIFT/" + entry["path"]
+            )
+
+            actual_hash = hashlib.sha256(
+                content
+            ).hexdigest()
+
+            if actual_hash != entry["sha256"]:
+                raise RuntimeError(
+                    "Source SHA256 verification failed."
+                )
+
+        expected_entries = {
+            "SHIFT/" + entry["path"]
+            for entry in manifest
+        } | set(generated)
+
+        if set(z.namelist()) != expected_entries:
+            raise RuntimeError(
+                "Unexpected archive entries detected."
+            )
+
+    # Do not overwrite an existing archive.
+    if output.exists():
+        raise FileExistsError(output.name)
+
+    temp_path.replace(output)
+
+finally:
+
+    if temp_path.exists():
+        temp_path.unlink()
+
+
+# ============================================================
+# Final report
+# ============================================================
+
+archive_hash = hashlib.sha256()
+
+with output.open("rb") as f:
+    for chunk in iter(
+        lambda: f.read(1024 * 1024),
+        b"",
+    ):
+        archive_hash.update(chunk)
+
+print("=" * 65)
+print("SHIFT ANONYMOUS SOURCE EXPORT")
+print("=" * 65)
+
+print("ZIP:", output)
+print("SOURCE FILES:", len(manifest))
+print("SHA256:", archive_hash.hexdigest())
+
+print(
+    "MISSING EXPECTED FILENAMES:",
+    missing_expected,
+)
+
+print(
+    "MISSING SOURCE ROOTS:",
+    missing_roots,
+)
+
+print(
+    "PRIVATE REVIEW REPORT:",
+    private_report,
+)
+
+print("ZIP INTEGRITY: PASSED")
+print("SOURCE HASH VERIFICATION: PASSED")
+print("AUTOMATED ANONYMITY SCREEN: PASSED")
+print("MANUAL ANONYMITY REVIEW: REQUIRED")
+print("PROTOCOL VALIDATION: NOT PERFORMED")
+print("TRAINING: NOT PERFORMED")
+print("EVALUATION: NOT PERFORMED")
+print("EXECUTION PROVENANCE: NOT VERIFIED")
+
+print("=" * 65)
