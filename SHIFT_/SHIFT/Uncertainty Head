@@ -1,0 +1,569 @@
+#!/usr/bin/env bash
+# Historical experiment launcher; requires the original source and checkpoints.
+(
+set -eo pipefail
+
+export WORK="${WORK:?Set WORK to the required local workspace}"
+export SRC="${SRC:?Set SRC to the required local workspace}"
+
+ROOT="${SHIFT_MODEL_ROOT:?Set SHIFT_MODEL_ROOT to the original experiment source directory}"
+IRREG="$SRC/ShiftingTime/experiments/scripts/irregular_time_series"
+
+PY="${PYTHON_BIN:-python}"
+
+export OLD="$WORK/mixture_nll_kgt1"
+export MC_SOURCE="$WORK/mc_inference_stability/mc_stability_resume.py"
+
+DEPS="${SHIFT_EXTRA_DEPS:?Set SHIFT_EXTRA_DEPS to the original compatibility dependency directory}"
+
+export SWEEP="$(mktemp -d "$WORK/uncertainty_head_retrain_v1.XXXXXX")"
+
+unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH
+
+export PYTHONNOUSERSITE=1
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=4
+export SWEEP_DEADLINE=0
+
+export PYTHONPATH="$DEPS:$IRREG/krno:$IRREG:$ROOT:$SRC/ShiftingTime/krno:$SRC/ShiftingTime"
+
+cd "$IRREG/krno"
+
+cat > "$SWEEP/train_head.py" <<'PYTHON'
+import os
+import sys
+import math
+import json
+import importlib.util
+
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+DATASET = sys.argv[1]
+OUT = Path(os.environ["SWEEP"]) / DATASET
+OUT.mkdir(parents=True, exist_ok=True)
+
+SEED = 1
+K = 16
+VAL_CAP = 1024
+EPOCHS = 30
+BATCH = 512
+LR = 1e-3
+
+torch.set_num_threads(4)
+
+spec = importlib.util.spec_from_file_location(
+    "previous_mc", os.environ["MC_SOURCE"]
+)
+
+mc = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mc
+spec.loader.exec_module(mc)
+
+mod, base, seeds = mc.import_launcher(DATASET)
+
+# Keep original experiment files untouched.
+mod.BASE = OUT
+mod.VAL_CAP = VAL_CAP
+
+args = mod.make_args(SEED)
+
+data, manifest = mod.load_data(args, SEED)
+
+model, ckpt, result, params = mc.load_model(
+    DATASET,
+    mod,
+    base,
+    SEED,
+    "conditional"
+)
+
+model.eval()
+
+for p in model.parameters():
+    p.requires_grad_(False)
+
+next_batch = getattr(mod, "next_batch", None)
+
+if next_batch is None:
+    next_batch = mod.batch_next
+
+
+def save_json(path, obj):
+    path.write_text(
+        json.dumps(obj, indent=2, allow_nan=False)
+    )
+
+
+# =====================================================
+# Cache original predictions and history features
+# =====================================================
+
+windows = []
+
+gen = data["val_dataloader"]
+
+print("CACHE START:", DATASET, flush=True)
+
+for i in range(data["n_val_batches"]):
+
+    batch = next_batch(gen)
+
+    if batch is None:
+        continue
+
+    if not bool(batch["mask_predicted_data"].bool().any()):
+        continue
+
+    mu, var, y, _ = mc.forecast(
+        model,
+        batch,
+        K,
+        20261207 + i
+    )
+
+    b = mc.gpu_batch(batch)
+
+    x = b["observed_data"].double()
+    xm = b["observed_mask"].bool()
+
+    target = b["data_to_predict"]
+    mask = b["mask_predicted_data"].bool()
+
+    assert x.ndim == 3
+    assert target.ndim == 3
+    assert x.shape[-1] == target.shape[-1]
+
+    C = x.shape[-1]
+
+    # History-only statistics.
+    safe_x = torch.where(
+        xm, x, torch.zeros_like(x)
+    )
+
+    count = xm.sum(dim=1).double()
+    denom = count.clamp_min(1.0)
+
+    hist_mean = safe_x.sum(dim=1) / denom
+
+    centered = torch.where(
+        xm,
+        x - hist_mean.unsqueeze(1),
+        torch.zeros_like(x)
+    )
+
+    hist_std = (
+        centered.square().sum(dim=1) / denom
+    ).sqrt()
+
+    observed_fraction = count / x.shape[1]
+
+    channel = torch.arange(
+        C, device=x.device
+    ).view(1, 1, C)
+
+    channel = channel.expand_as(target)[mask]
+
+    features = torch.cat([
+        hist_mean[0, channel].unsqueeze(1),
+        hist_std[0, channel].unsqueeze(1),
+        observed_fraction[0, channel].unsqueeze(1),
+        F.one_hot(channel, C).double(),
+        mu.mean(dim=0).unsqueeze(1)
+    ], dim=1)
+
+    assert features.shape[0] == y.numel()
+    assert torch.isfinite(features).all()
+
+    windows.append({
+        "index": i,
+        "mu": mu.cpu(),
+        "lv": var.log().cpu(),
+        "y": y.cpu(),
+        "features": features.cpu()
+    })
+
+    if (i + 1) % 64 == 0:
+        print(
+            "CACHE:",
+            i+1,
+            "/",
+            data["n_val_batches"],
+            flush=True
+        )
+
+assert len(windows) >= 100
+
+del model
+torch.cuda.empty_cache()
+
+# =====================================================
+# Separate calibration-fit and held-out validation
+# =====================================================
+
+g = torch.Generator().manual_seed(20261207)
+
+order = torch.randperm(
+    len(windows), generator=g
+).tolist()
+
+mid = len(order) // 2
+
+fit_ids = order[:mid]
+eval_ids = order[mid:]
+
+assert not set(fit_ids) & set(eval_ids)
+
+
+def pack(ids):
+
+    return (
+        torch.cat(
+            [windows[i]["mu"] for i in ids],
+            dim=1
+        ),
+        torch.cat(
+            [windows[i]["lv"] for i in ids],
+            dim=1
+        ),
+        torch.cat(
+            [windows[i]["y"] for i in ids]
+        ),
+        torch.cat(
+            [windows[i]["features"] for i in ids],
+            dim=0
+        )
+    )
+
+
+mu_fit, lv_fit, y_fit, x_fit = pack(fit_ids)
+
+mu_eval, lv_eval, y_eval, x_eval = pack(eval_ids)
+
+x_mean = x_fit.mean(dim=0)
+
+x_std = x_fit.std(
+    dim=0, unbiased=False
+).clamp_min(1e-3)
+
+x_fit = (x_fit-x_mean)/x_std
+x_eval = (x_eval-x_mean)/x_std
+
+print("FIT WINDOWS:", len(fit_ids))
+print("EVAL WINDOWS:", len(eval_ids))
+print("FIT TARGETS:", y_fit.numel())
+print("EVAL TARGETS:", y_eval.numel())
+
+# =====================================================
+# Exact marginal finite-mixture NLL
+# =====================================================
+
+def mixture_nll(mu, lv, y):
+
+    lv = lv.clamp(-14, 8)
+
+    lp = -0.5 * (
+        math.log(2*math.pi)
+        + lv
+        + (mu-y).square()*torch.exp(-lv)
+    )
+
+    return (
+        -torch.logsumexp(lp, dim=0)
+        + math.log(mu.shape[0])
+    ).mean()
+
+
+# =====================================================
+# Baseline: global variance scaling
+# =====================================================
+
+with torch.no_grad():
+
+    candidates = torch.linspace(
+        -3.0, 5.0, 161,
+        dtype=torch.float64
+    )
+
+    scores = [
+        float(mixture_nll(
+            mu_fit,
+            lv_fit + a,
+            y_fit
+        ))
+        for a in candidates
+    ]
+
+    best_log_scale = float(
+        candidates[scores.index(min(scores))]
+    )
+
+print("GLOBAL VARIANCE SCALE:",
+      math.exp(best_log_scale))
+
+# =====================================================
+# Train history-conditioned variance correction
+# =====================================================
+
+torch.manual_seed(SEED)
+
+head = nn.Sequential(
+    nn.Linear(x_fit.shape[1], 32),
+    nn.GELU(),
+    nn.Linear(32, 32),
+    nn.GELU(),
+    nn.Linear(32, 1)
+).double()
+
+nn.init.zeros_(head[-1].weight)
+
+nn.init.constant_(
+    head[-1].bias,
+    best_log_scale
+)
+
+optimizer = torch.optim.AdamW(
+    head.parameters(),
+    lr=LR,
+    weight_decay=1e-4
+)
+
+history = []
+
+for epoch in range(EPOCHS):
+
+    head.train()
+
+    perm = torch.randperm(y_fit.numel())
+
+    total_loss = 0.0
+    total_n = 0
+
+    for idx in perm.split(BATCH):
+
+        correction = head(
+            x_fit[idx]
+        ).squeeze(-1)
+
+        new_lv = (
+            lv_fit[:, idx]
+            + correction.unsqueeze(0)
+        )
+
+        loss = mixture_nll(
+            mu_fit[:, idx],
+            new_lv,
+            y_fit[idx]
+        )
+
+        assert torch.isfinite(loss)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        loss.backward()
+
+        torch.nn.utils.clip_grad_norm_(
+            head.parameters(), 1.0
+        )
+
+        optimizer.step()
+
+        total_loss += float(loss.detach())*len(idx)
+        total_n += len(idx)
+
+    row = {
+        "epoch": epoch+1,
+        "fit_nll": total_loss/total_n
+    }
+
+    history.append(row)
+
+    print("TRAIN:", row, flush=True)
+
+# =====================================================
+# Evaluate all three variants on identical windows
+# =====================================================
+
+@torch.no_grad()
+def evaluate(mu, lv, y):
+
+    var = lv.clamp(-14, 8).exp()
+
+    sums = {}
+
+    for j in range(0, y.numel(), 256):
+
+        values, _, _, _ = mc.measure(
+            mu[:, j:j+256],
+            var[:, j:j+256],
+            y[j:j+256]
+        )
+
+        for key, value in values.items():
+
+            sums[key] = (
+                sums.get(key, 0.0) + float(value)
+            )
+
+    n = y.numel()
+
+    out = {
+        key: value/n
+        for key, value in sums.items()
+    }
+
+    out["u_total"] = (
+        out["u_temporal"] + out["u_value"]
+    )
+
+    out["temporal_share_percent"] = (
+        100*out["u_temporal"]
+        / max(out["u_total"], 1e-30)
+    )
+
+    out["calibration_error"] = sum(
+        abs(out["coverage"+str(c)] - c/100)
+        for c in (50, 80, 95)
+    ) / 3
+
+    out["observed_targets"] = n
+
+    return out
+
+
+head.eval()
+
+with torch.no_grad():
+
+    correction = head(
+        x_eval
+    ).squeeze(-1)
+
+    variants = {
+        "original": lv_eval,
+        "global_scaling":
+            lv_eval + best_log_scale,
+        "context_calibration":
+            lv_eval + correction.unsqueeze(0)
+    }
+
+    results = {}
+
+    for name, lv in variants.items():
+
+        metrics = evaluate(
+            mu_eval, lv, y_eval
+        )
+
+        results[name] = metrics
+
+        print(
+            "\nRESULT:",
+            name,
+            json.dumps(metrics, indent=2),
+            flush=True
+        )
+
+# Mean and temporal variance must stay unchanged.
+for name, row in results.items():
+
+    assert abs(
+        row["mse"]-results["original"]["mse"]
+    ) < 1e-12
+
+    assert abs(
+        row["u_temporal"]
+        - results["original"]["u_temporal"]
+    ) < 1e-12
+
+torch.save({
+    "head": head.state_dict(),
+    "input_dim": x_fit.shape[1],
+    "feature_mean": x_mean,
+    "feature_std": x_std,
+    "global_log_scale": best_log_scale,
+    "base_checkpoint": str(ckpt),
+    "base_checkpoint_sha256": mc.sha(ckpt),
+    "dataset": DATASET,
+    "K_eval": K,
+    "seed": SEED
+}, OUT/"context_head.pt")
+
+report = {
+    "dataset": DATASET,
+    "seed": SEED,
+    "K_eval": K,
+    "checkpoint": str(ckpt),
+    "checkpoint_sha256": mc.sha(ckpt),
+    "fit_windows": len(fit_ids),
+    "evaluation_windows": len(eval_ids),
+    "fit_window_indices": [
+        windows[i]["index"] for i in fit_ids
+    ],
+    "evaluation_window_indices": [
+        windows[i]["index"] for i in eval_ids
+    ],
+    "global_variance_scale":
+        math.exp(best_log_scale),
+    "results": results,
+    "training_history": history
+}
+
+save_json(OUT/"results.json", report)
+
+print("COMPLETE:", DATASET)
+print("SAVED:", OUT/"results.json")
+
+PYTHON
+
+"$PY" -m py_compile "$SWEEP/train_head.py"
+
+for DATASET in ushcn mimic
+do
+
+    "$PY" -u "$SWEEP/train_head.py" "$DATASET" \
+        2>&1 | tee "$SWEEP/${DATASET}.log"
+
+done
+
+echo "========== FINAL COMPARISON =========="
+
+"$PY" - <<'PYTHON'
+import os
+import json
+from pathlib import Path
+
+root = Path(os.environ["SWEEP"])
+
+for dataset in ("ushcn", "mimic"):
+
+    p = root/dataset/"results.json"
+
+    if not p.exists():
+        continue
+
+    report = json.loads(p.read_text())
+
+    print("\nDATASET:", dataset)
+    print("GLOBAL SCALE:", report["global_variance_scale"])
+
+    for name, r in report["results"].items():
+
+        print(
+            name,
+            "MSE=", r["mse"],
+            "NLL=", r["marginal_nll"],
+            "CRPS=", r["crps"],
+            "Cov95=", r["coverage95"],
+            "CalError=", r["calibration_error"],
+            "Utemp=", r["u_temporal"],
+            "Uvalue=", r["u_value"]
+        )
+PYTHON
+
+echo "SAVED IN: $SWEEP"
+
+)
