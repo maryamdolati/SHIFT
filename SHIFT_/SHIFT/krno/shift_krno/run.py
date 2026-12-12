@@ -188,10 +188,17 @@ def upstream_identity(root):
     except (OSError,subprocess.CalledProcessError) as exc:
         raise RuntimeError('Official KRNO source must be an inspectable git clone') from exc
     if dirty:raise ValueError('Upstream source has uncommitted modifications; pin a clean commit')
+    native_dir=root/'krno'
+    expected=(native_dir/'khatriraonop'/'__init__.py').resolve()
+    if not expected.is_file():raise FileNotFoundError('Upstream khatriraonop package missing')
+    # Prefer the requested clean upstream over the vendored copy.
+    # Never swap a module which was already imported from elsewhere.
+    sys.path.insert(0,str(native_dir))
+    importlib.invalidate_caches()
     package=importlib.util.find_spec('khatriraonop')
     if package is None:raise ImportError('Original khatriraonop is not installed')
     actual=Path(package.origin).resolve()
-    if root not in actual.parents:
+    if actual != expected:
         raise RuntimeError('Imported khatriraonop is NOT from --upstream-root; '
                            'pip install -e <upstream>/krno and verify module path')
     return dict(verified=True,repository=str(root),commit=sha,
@@ -269,7 +276,7 @@ def parser():
     p.add_argument('--rate',type=float,default=.00001)
     p.add_argument('--length',type=float,default=.005)
     p.add_argument('--kl',type=float,default=0.)
-    p.add_argument('--architecture',choices=['krno_reference','krno_warp','shift','krno_control'],default='shift')
+    p.add_argument('--architecture',choices=['krno_reference','krno_warp','shift','krno_control'],default='krno_warp')
     p.add_argument('--probabilistic',action='store_true',help='Identical 2*C Gaussian heads in paired arms')
     p.add_argument('--probabilistic-audit',action='store_true',help='Evaluate masked finite-mixture metrics, no normal shortcut')
     p.add_argument('--mode',choices=['conditional','deterministic','fixed','random','unconditional','shuffled'],default='conditional')
