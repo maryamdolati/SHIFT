@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# Historical experiment launcher; requires the original source and checkpoints.
+(
+set -eo pipefail
+
+export WORK="${WORK:?Set WORK to the required local workspace}"
+export SRC="${SRC:?Set SRC to the required local workspace}"
+
+export AMB="$WORK/controlled_temporal_ambiguity"
+
+PY="${PYTHON_BIN:-python}"
+
+RUNNER="${SHIFT_AMBIGUITY_RUNNER:?Set SHIFT_AMBIGUITY_RUNNER to the original runner file}"
+
+mkdir -p "$AMB/data" "$AMB/runs" "$AMB/logs"
+
+unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH
+
+export PYTHONNOUSERSITE=1
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=4
+
+cat > "$AMB/generate_ambiguity.py" <<'PYTHON'
+
+import os
+import json
+import hashlib
+from pathlib import Path
+import numpy as np
+
+OUT = Path(os.environ["AMB"])/"data"
+OUT.mkdir(parents=True, exist_ok=True)
+
+LENGTH = 64
+HORIZON = 10
+
+TEMP_LEVELS = np.array([
+    0.00, 0.06, 0.12
+])
+
+VALUE_LEVELS = np.array([
+    0.02, 0.08, 0.16
+])
+
+SPLITS = {
+    "train": (4500, 92021),
+    "val": (900, 92022),
+    "test": (1800, 92023)
+}
+
+
+def sha(path):
+
+    return hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+
+
+def generate_split(n, seed):
+
+    assert n % 9 == 0
+
+    rng = np.random.default_rng(seed)
+
+    groups = np.repeat(
+        np.arange(9), n//9
+    )
+
+    rng.shuffle(groups)
+
+    temporal_id = groups // 3
+    value_id = groups % 3
+
+    delta = TEMP_LEVELS[temporal_id]
+    sigma = VALUE_LEVELS[value_id]
+
+    amplitude = rng.uniform(
+        0.6, 1.2, size=n
+    )
+
+    phase = rng.uniform(
+        -np.pi, np.pi, size=n
+    )
+
+    ti = np.linspace(
+        0, 1, LENGTH
+    )
+
+    to = 1 + np.arange(
+        1, HORIZON+1
+    )/(LENGTH-1)
+
+    history = (
+        amplitude[:, None]
+        * np.sin(
+            2*np.pi*ti[None, :]
+            + phase[:, None]
+        )
+    )
+
+    x = np.zeros(
+        (n, LENGTH, 2),
+        dtype=np.float32
+    )
+
+    x[:, :, 0] = history
+
+    # Observable context identifies the ambiguity
+    # and noise regimes, not the future realization.
+    x[:, :LENGTH//2, 1] = (
+        delta[:, None]/TEMP_LEVELS.max()
+    )
+
+    x[:, LENGTH//2:, 1] = (
+        sigma[:, None]/VALUE_LEVELS.max()
+    )
+
+    # Two equally probable future timing scenarios.
+    mu_plus = amplitude[:, None]*np.sin(
+        2*np.pi*(
+            to[None, :]
+            + delta[:, None]
+        )
+        + phase[:, None]
+    )
+
+    mu_minus = amplitude[:, None]*np.sin(
+        2*np.pi*(
+            to[None, :]
+            - delta[:, None]
+        )
+        + phase[:, None]
+    )
+
+    true_mean = (
+        mu_plus + mu_minus
+    )/2
+
+    true_u_temporal = (
+        mu_plus-mu_minus
+    )**2/4
+
+    true_u_value = np.broadcast_to(
+        sigma[:, None]**2,
+        (n, HORIZON)
+    ).copy()
+
+    true_u_total = (
+        true_u_temporal
+        + true_u_value
+    )
+
+    # One realized future per input history.
+    # Temporal ambiguity is shared across its horizon.
+    z = rng.choice(
+        [-1, 1], size=n
+    )
+
+    conditional_mean = np.where(
+        z[:, None] == 1,
+        mu_plus,
+        mu_minus
+    )
+
+    noise = rng.normal(
+        0, 1, size=(n, HORIZON)
+    )*sigma[:, None]
+
+    y = conditional_mean + noise
+
+    times = np.repeat(
+        ti[None, :], n, axis=0
+    ).astype(np.float32)
+
+    delta_t = np.zeros(
+        (n, LENGTH, 1),
+        dtype=np.float32
+    )
+
+    delta_t[:, 1:, 0] = np.diff(
+        times, axis=1
+    )
+
+    # Ordinary model inputs and forecasting labels.
+    data = dict(
+        x=x,
+        y=y[:, :, None].astype(np.float32),
+        mask=np.ones_like(x),
+        times=times,
+        delta_t=delta_t
+    )
+
+    # Oracle information is stored separately.
+    # It must never be used in the training objective
+    # or in model selection.
+    oracle = dict(
+        group=groups,
+        temporal_id=temporal_id,
+        value_id=value_id,
+        temporal_delta=delta,
+        value_sigma=sigma,
+        future_times=to,
+        true_mean=true_mean[:, :, None],
+        true_u_temporal=true_u_temporal[:, :, None],
+        true_u_value=true_u_value[:, :, None],
+        true_u_total=true_u_total[:, :, None],
+        mu_plus=mu_plus[:, :, None],
+        mu_minus=mu_minus[:, :, None]
+    )
+
+    assert np.isfinite(x).all()
+    assert np.isfinite(y).all()
+    assert np.all(true_u_temporal >= 0)
+    assert np.all(true_u_value > 0)
+
+    assert np.allclose(
+        true_u_total,
+        true_u_temporal+true_u_value
+    )
+
+    assert np.allclose(
+        true_u_temporal[temporal_id == 0],
+        0
+    )
+
+    for g in range(9):
+
+        assert (groups == g).sum() == n//9
+
+    return data, oracle
+
+
+manifest = {
+    "experiment":
+        "controlled_temporal_ambiguity",
+    "input_length": LENGTH,
+    "horizon": HORIZON,
+    "input_channels": 2,
+    "output_channels": 1,
+    "temporal_levels": TEMP_LEVELS.tolist(),
+    "value_levels": VALUE_LEVELS.tolist(),
+    "training_seeds": [11,22,33,44,55],
+    "oracle_used_for_training": False,
+    "splits": {}
+}
+
+for split, (n, seed) in SPLITS.items():
+
+    data, oracle = generate_split(
+        n, seed
+    )
+
+    dp = OUT/f"{split}.npz"
+    op = OUT/f"{split}_oracle.npz"
+
+    np.savez_compressed(dp, **data)
+    np.savez_compressed(op, **oracle)
+
+    manifest["splits"][split] = {
+        "n": n,
+        "seed": seed,
+        "data_sha256": sha(dp),
+        "oracle_sha256": sha(op)
+    }
+
+    print(
+        "\nSPLIT:", split,
+        "X:", data["x"].shape,
+        "Y:", data["y"].shape
+    )
+
+    print(
+        "group,delta,sigma,n,"
+        "true_temporal,true_value,true_total"
+    )
+
+    for g in range(9):
+
+        m = oracle["group"] == g
+
+        print(
+            g,
+            TEMP_LEVELS[g//3],
+            VALUE_LEVELS[g%3],
+            int(m.sum()),
+            float(
+                oracle["true_u_temporal"][m].mean()
+            ),
+            float(
+                oracle["true_u_value"][m].mean()
+            ),
+            float(
+                oracle["true_u_total"][m].mean()
+            ),
+            sep=","
+        )
+
+(OUT/"protocol.json").write_text(
+    json.dumps(manifest, indent=2)
+)
+
+print("\nDATA GENERATION: PASS")
+print("TRAIN/VAL/TEST:", 4500, 900, 1800)
+print("BALANCED GROUPS: 9")
+print("ORACLE DECOMPOSITION: PASS")
+print("NEW TRAINING RUNS: 0")
+
+PYTHON
+
+"$PY" "$AMB/generate_ambiguity.py" \
+    2>&1 | tee "$AMB/logs/data_generation.log"
+
+echo "========== DATA FILES =========="
+
+ls -lh "$AMB/data"
+
+echo "========== RUNNER SOURCE =========="
+
+wc -l "$RUNNER"
+cat "$RUNNER"
+
+echo "========== MODEL SOURCE FILES =========="
+
+find "$(dirname "$RUNNER")" \
+    -maxdepth 2 -type f -name '*.py' \
+    | sort
+
+)
