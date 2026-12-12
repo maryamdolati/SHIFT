@@ -1,0 +1,1415 @@
+#!/usr/bin/env bash
+# Historical experiment launcher; requires the original source and checkpoints.
+(
+set -eo pipefail
+
+export WORK="${WORK:?Set WORK to the required local workspace}"
+export SRC="${SRC:?Set SRC to the required local workspace}"
+export AMB="$WORK/controlled_temporal_ambiguity"
+
+ROOT="${SHIFT_MODEL_ROOT:?Set SHIFT_MODEL_ROOT to the original experiment source directory}"
+PY="${PYTHON_BIN:-python}"
+
+unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH
+
+export PYTHONPATH="$ROOT:$SRC/ShiftingTime/krno:$SRC/ShiftingTime"
+export PYTHONNOUSERSITE=1
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=4
+
+ulimit -c 0
+
+cd "$ROOT"
+
+mkdir -p "$AMB/runs" "$AMB/logs"
+
+cat > "$AMB/train_ambiguity.py" <<'PYTHON'
+import os
+import sys
+import csv
+import gc
+import json
+import math
+import inspect
+import hashlib
+
+from pathlib import Path
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from torch.utils.data import DataLoader
+
+from cjzj import runner as r
+from cjzj.synthetic import SyntheticDataset
+
+
+# ===================================================
+# Prespecified experiment settings
+# ===================================================
+
+ROOT = Path(os.environ["AMB"])
+DATA = ROOT/"data"
+OUT = ROOT/"runs"
+
+DEVICE = torch.device("cuda:0")
+
+SEEDS = (11, 22, 33, 44, 55)
+
+MAX_EPOCHS = 50
+MIN_EPOCHS = 10
+PATIENCE = 8
+
+BATCH = 32
+EVAL_BATCH = 16
+
+K_TRAIN = 8
+K_VAL = 16
+K_TEST = 64
+
+LR = 3e-4
+WEIGHT_DECAY = 1e-6
+
+LOG2PI = math.log(2*math.pi)
+
+assert torch.cuda.is_available()
+assert torch.cuda.device_count() == 1
+
+print("GPU:", torch.cuda.get_device_name(0))
+print("RUNNER:", r.__file__)
+print("CONTROL SOURCE:", inspect.getfile(r.ControlledSHIFT))
+print("AVAILABLE VARIANTS:", r.TRAIN_VARIANTS)
+
+
+def resolve_variant(*candidates):
+
+    for name in candidates:
+
+        if name in r.TRAIN_VARIANTS:
+            return name
+
+    raise RuntimeError(
+        f"No matching variant: {candidates}; "
+        f"available={r.TRAIN_VARIANTS}"
+    )
+
+
+VARIANTS = {
+    "fixed": resolve_variant(
+        "fixed",
+        "fixed_coordinate",
+        "fixed-coordinate",
+        "identity",
+        "no_warp"
+    ),
+
+    "deterministic": resolve_variant(
+        "deterministic",
+        "deterministic_warp",
+        "deterministic-warp",
+        "deterministic_input_conditioned",
+        "deterministic_map",
+        "det"
+    ),
+
+    "random": resolve_variant(
+        "random",
+        "random_warp",
+        "random-warp",
+        "random_input_independent",
+        "random_independent",
+        "random_input_independent_warp"
+    ),
+
+    "full": resolve_variant("full")
+}
+
+assert len(set(VARIANTS.values())) == 4
+
+print("SELECTED VARIANTS:", VARIANTS)
+
+
+# ===================================================
+# Data and source integrity
+# ===================================================
+
+def sha(path):
+
+    return hashlib.sha256(
+        Path(path).read_bytes()
+    ).hexdigest()
+
+
+manifest = json.loads(
+    (DATA/"protocol.json").read_text()
+)
+
+for split in ("train", "val", "test"):
+
+    info = manifest["splits"][split]
+
+    assert sha(DATA/f"{split}.npz") == (
+        info["data_sha256"]
+    )
+
+    assert sha(DATA/f"{split}_oracle.npz") == (
+        info["oracle_sha256"]
+    )
+
+print("DATA INTEGRITY: PASS")
+
+assert manifest["input_length"] == 64
+assert manifest["horizon"] == 10
+
+cfg = replace(
+    r.get_config("mujoco"),
+    key="synthetic",
+    family="temporal",
+    input_length=64,
+    forecast_horizon=10,
+    batch_size=BATCH
+)
+
+source_hashes = {
+    "runner": sha(r.__file__),
+    "controls": sha(
+        inspect.getfile(r.ControlledSHIFT)
+    ),
+    "configuration": sha(
+        inspect.getfile(r.get_config)
+    ),
+    "training_script": sha(__file__)
+}
+
+print("SOURCE HASHES:", source_hashes)
+
+
+def save_json(path, obj):
+
+    path = Path(path)
+
+    path.parent.mkdir(
+        parents=True, exist_ok=True
+    )
+
+    tmp = path.with_suffix(".tmp")
+
+    tmp.write_text(
+        json.dumps(
+            obj,
+            indent=2,
+            allow_nan=False
+        )
+    )
+
+    tmp.replace(path)
+
+
+def save_checkpoint(path, obj):
+
+    tmp = Path(str(path)+".tmp")
+
+    torch.save(obj, tmp)
+
+    tmp.replace(path)
+
+
+def write_csv(path, rows):
+
+    if not rows:
+        return
+
+    fields = list(dict.fromkeys(
+        k for row in rows for k in row
+    ))
+
+    path = Path(path)
+    tmp = path.with_suffix(".tmp")
+
+    with tmp.open("w") as h:
+
+        w = csv.DictWriter(
+            h, fieldnames=fields
+        )
+
+        w.writeheader()
+        w.writerows(rows)
+
+    tmp.replace(path)
+
+
+def make_model(variant, seed):
+
+    r.seed_everything(seed)
+
+    args = SimpleNamespace(
+        model="shift",
+        variant=VARIANTS[variant],
+        variance_head="paper",
+        noise_std=0.1,
+        dropout_p=0.1,
+        random_scale=1.0
+    )
+
+    model = r.create_model(
+        args, cfg, 2, 1
+    ).to(DEVICE)
+
+    return model
+
+
+def make_loader(split, batch_size, seed):
+
+    dataset = SyntheticDataset(
+        DATA/f"{split}.npz"
+    )
+
+    generator = (
+        torch.Generator().manual_seed(seed)
+    )
+
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=(split == "train"),
+        generator=generator,
+        num_workers=0
+    )
+
+
+# ===================================================
+# Predictive mixture
+#
+# The same sampled timing scenario is shared
+# across the complete forecast horizon.
+# ===================================================
+
+def forward(model, batch, k):
+
+    b = r.to_device(batch, DEVICE)
+
+    pred = r.forecast(model, b, k)
+
+    mu = pred.means
+    var = pred.variances
+    y = b["y"]
+
+    # Runner uses B,K,H,C.
+    assert mu.ndim == 4
+    assert mu.shape == var.shape
+    assert mu.shape[0] == y.shape[0]
+    assert mu.shape[2:] == y.shape[1:]
+
+    assert torch.isfinite(mu).all()
+    assert torch.isfinite(var).all()
+    assert (var > 0).all()
+
+    assert torch.allclose(
+        mu.mean(dim=1),
+        pred.predictive_mean,
+        atol=1e-5,
+        rtol=1e-4
+    )
+
+    return mu, var, y
+
+
+def joint_nll(mu, var, y):
+
+    logp = -0.5*(
+        LOG2PI
+        + var.log()
+        + (y[:, None]-mu).square()/var
+    )
+
+    # Sum over forecast components first.
+    # Then marginalize over the sampled warp.
+    component_lp = logp.sum(dim=(2, 3))
+
+    nll = -(
+        torch.logsumexp(
+            component_lp, dim=1
+        )
+        - math.log(mu.shape[1])
+    )
+
+    return nll/(y.shape[1]*y.shape[2])
+
+
+def run_epoch(
+    model,
+    loader,
+    k,
+    seed,
+    optimizer=None
+):
+
+    training = optimizer is not None
+
+    r.seed_everything(seed)
+
+    model.train(training)
+
+    total = 0.0
+    count = 0
+
+    for batch in loader:
+
+        with torch.set_grad_enabled(
+            training
+        ):
+
+            mu, var, y = forward(
+                model, batch, k
+            )
+
+            loss = joint_nll(
+                mu, var, y
+            ).mean()
+
+            assert torch.isfinite(loss)
+
+            if training:
+
+                optimizer.zero_grad(
+                    set_to_none=True
+                )
+
+                loss.backward()
+
+                grad_norm = (
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), 1.0
+                    )
+                )
+
+                assert torch.isfinite(
+                    grad_norm
+                )
+
+                optimizer.step()
+
+        total += (
+            float(loss.detach())*len(y)
+        )
+
+        count += len(y)
+
+    assert count == len(loader.dataset)
+
+    return total/count
+
+
+# ===================================================
+# Smoke tests: only training data, no test access.
+# ===================================================
+
+def smoke():
+
+    batch = next(iter(
+        make_loader("train", 4, 11)
+    ))
+
+    for variant in VARIANTS:
+
+        model = make_model(variant, 11)
+        model.train()
+
+        mu, var, y = forward(
+            model, batch, K_TRAIN
+        )
+
+        if variant in ("random", "full"):
+
+            assert mu.shape[1] == K_TRAIN
+
+        if variant in (
+            "fixed", "deterministic"
+        ):
+
+            assert torch.allclose(
+                mu,
+                mu[:, :1].expand_as(mu),
+                atol=1e-6,
+                rtol=1e-5
+            ), (
+                "Unexpected stochastic means",
+                variant
+            )
+
+        loss = joint_nll(
+            mu, var, y
+        ).mean()
+
+        loss.backward()
+
+        grads = [
+            p.grad for p in model.parameters()
+            if p.grad is not None
+        ]
+
+        assert grads
+
+        assert all(
+            torch.isfinite(g).all()
+            for g in grads
+        )
+
+        print(
+            "SMOKE PASS:",
+            variant,
+            "shape=", tuple(mu.shape),
+            "loss=", float(loss.detach()),
+            "parameters=",
+            r.trainable_parameters(model)
+        )
+
+        del model, mu, var, loss, grads
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+# ===================================================
+# Training and validation-only model selection
+# ===================================================
+
+def train(variant, seed):
+
+    dst = OUT/variant/f"seed{seed}"
+    dst.mkdir(parents=True, exist_ok=True)
+
+    signature = {
+        "variant": variant,
+        "native_variant": VARIANTS[variant],
+        "seed": seed,
+        "max_epochs": MAX_EPOCHS,
+        "min_epochs": MIN_EPOCHS,
+        "patience": PATIENCE,
+        "batch_size": BATCH,
+        "eval_batch_size": EVAL_BATCH,
+        "k_train": K_TRAIN,
+        "k_val": K_VAL,
+        "k_test": K_TEST,
+        "lr": LR,
+        "weight_decay": WEIGHT_DECAY,
+        "objective": "joint_mixture_nll",
+        "variance_head": "paper",
+        "data_sha256": sha(
+            DATA/"protocol.json"
+        ),
+        "source_hashes": source_hashes
+    }
+
+    done = dst/"training_complete.json"
+
+    if done.exists():
+
+        saved = json.loads(
+            done.read_text()
+        )
+
+        assert saved["config"] == signature
+
+        assert sha(dst/"best.pt") == (
+            saved["checkpoint_sha256"]
+        )
+
+        print("SKIP TRAIN:", variant, seed)
+
+        return
+
+    model = make_model(variant, seed)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LR,
+        weight_decay=WEIGHT_DECAY
+    )
+
+    best = float("inf")
+    best_epoch = 0
+    start = 0
+    history = []
+
+    last = dst/"last.pt"
+
+    if last.exists():
+
+        state = torch.load(
+            last,
+            map_location=DEVICE,
+            weights_only=True
+        )
+
+        assert state["config"] == signature
+
+        model.load_state_dict(
+            state["model"], strict=True
+        )
+
+        optimizer.load_state_dict(
+            state["optimizer"]
+        )
+
+        start = state["epoch"]
+        best = state["best"]
+        best_epoch = state["best_epoch"]
+        history = state["history"]
+
+        print(
+            "RESUME:",
+            variant, seed,
+            "epoch=", start+1
+        )
+
+    val_loader = make_loader(
+        "val", EVAL_BATCH, 71000+seed
+    )
+
+    params = r.trainable_parameters(model)
+
+    for epoch in range(
+        start, MAX_EPOCHS
+    ):
+
+        train_seed = (
+            seed+1000*(epoch+1)
+        )
+
+        train_loader = make_loader(
+            "train", BATCH, train_seed
+        )
+
+        tr = run_epoch(
+            model,
+            train_loader,
+            K_TRAIN,
+            train_seed,
+            optimizer
+        )
+
+        # Fixed validation RNG across epochs.
+        va = run_epoch(
+            model,
+            val_loader,
+            K_VAL,
+            71000+seed
+        )
+
+        history.append({
+            "epoch": epoch+1,
+            "train_nll": tr,
+            "val_nll": va
+        })
+
+        if va < best:
+
+            best = va
+            best_epoch = epoch+1
+
+            save_checkpoint(
+                dst/"best.pt",
+                {
+                    "model": model.state_dict(),
+                    "config": signature,
+                    "best_epoch": best_epoch,
+                    "best_val_nll": best
+                }
+            )
+
+        save_checkpoint(
+            last,
+            {
+                "config": signature,
+                "model": model.state_dict(),
+                "optimizer":
+                    optimizer.state_dict(),
+                "epoch": epoch+1,
+                "best": best,
+                "best_epoch": best_epoch,
+                "history": history
+            }
+        )
+
+        print(
+            f"TRAIN {variant} seed={seed} "
+            f"epoch={epoch+1}/{MAX_EPOCHS} "
+            f"train={tr:.6f} "
+            f"val={va:.6f} "
+            f"best={best:.6f}",
+            flush=True
+        )
+
+        if (
+            epoch+1 >= MIN_EPOCHS
+            and epoch+1-best_epoch >= PATIENCE
+        ):
+
+            print("EARLY STOP:", variant, seed)
+            break
+
+    assert best_epoch > 0
+
+    save_json(
+        done,
+        {
+            "config": signature,
+            "parameters": params,
+            "best_epoch": best_epoch,
+            "best_val_nll": best,
+            "checkpoint_sha256":
+                sha(dst/"best.pt"),
+            "history": history
+        }
+    )
+
+    print(
+        "TRAIN COMPLETE:",
+        variant, seed,
+        "best_epoch=", best_epoch,
+        "parameters=", params
+    )
+
+    del model, optimizer
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+# ===================================================
+# Exact marginal Gaussian-mixture CRPS
+# ===================================================
+
+def gaussian_abs(delta, sd):
+
+    z = delta/sd
+
+    return (
+        sd*math.sqrt(2/math.pi)
+        *torch.exp(-0.5*z.square())
+        +delta*torch.erf(
+            z/math.sqrt(2)
+        )
+    )
+
+
+@torch.no_grad()
+def score_batch(mu, var, y):
+
+    mu = mu.double()
+    var = var.double()
+    y = y.double()
+
+    mean = mu.mean(dim=1)
+
+    ut = mu.var(
+        dim=1, unbiased=False
+    )
+
+    uv = var.mean(dim=1)
+
+    lp = -0.5*(
+        LOG2PI
+        + var.log()
+        + (y[:, None]-mu).square()/var
+    )
+
+    marginal = -(
+        torch.logsumexp(lp, dim=1)
+        - math.log(mu.shape[1])
+    )
+
+    a = gaussian_abs(
+        y[:, None]-mu,
+        var.sqrt()
+    ).mean(dim=1)
+
+    b = gaussian_abs(
+        mu[:, :, None]-mu[:, None, :],
+        (
+            var[:, :, None]
+            +var[:, None, :]
+        ).sqrt()
+    ).mean(dim=(1, 2))
+
+    crps = a-0.5*b
+
+    pit = (
+        0.5*(
+            1+torch.erf(
+                (
+                    y[:, None]-mu
+                )/(2*var).sqrt()
+            )
+        )
+    ).mean(dim=1)
+
+    centered = (
+        mu-mean[:, None]
+    ).squeeze(-1)
+
+    covariance = (
+        torch.einsum(
+            "bkh,bkj->bhj",
+            centered,
+            centered
+        )/mu.shape[1]
+    )
+
+    def avg(t):
+
+        return t.mean(
+            dim=(1, 2)
+        )
+
+    result = {
+        "mse": avg((mean-y).square()),
+        "mae": avg((mean-y).abs()),
+        "joint_nll": joint_nll(mu,var,y),
+        "marginal_nll": avg(marginal),
+        "crps": avg(crps),
+        "u_temporal": avg(ut),
+        "u_value": avg(uv),
+        "u_total": avg(ut+uv)
+    }
+
+    for level in (50, 80, 95):
+
+        low = (1-level/100)/2
+
+        result[f"coverage{level}"] = avg(
+            (
+                (pit >= low)
+                &(pit <= 1-low)
+            ).double()
+        )
+
+    arrays = {
+        k:v.cpu().numpy()
+        for k,v in result.items()
+    }
+
+    arrays.update({
+        "mean_map": mean.cpu().numpy(),
+        "ut_map": ut.cpu().numpy(),
+        "uv_map": uv.cpu().numpy(),
+        "covariance":
+            covariance.cpu().numpy()
+    })
+
+    return arrays
+
+
+# ===================================================
+# Oracle comparisons
+#
+# Oracle files are loaded ONLY during test scoring.
+# They never contribute to training or validation.
+# ===================================================
+
+def add_oracle_metrics(arrays, oracle):
+
+    true_mean = oracle["true_mean"]
+    true_ut = oracle["true_u_temporal"]
+    true_uv = oracle["true_u_value"]
+
+    mu = arrays["mean_map"]
+    ut = arrays["ut_map"]
+    uv = arrays["uv_map"]
+
+    def avg(x):
+
+        return x.mean(axis=(1, 2))
+
+    arrays["mean_oracle_mse"] = avg(
+        (mu-true_mean)**2
+    )
+
+    arrays["temporal_variance_mae"] = avg(
+        abs(ut-true_ut)
+    )
+
+    arrays["value_variance_mae"] = avg(
+        abs(uv-true_uv)
+    )
+
+    arrays["total_variance_mae"] = avg(
+        abs(
+            ut+uv-true_ut-true_uv
+        )
+    )
+
+    arrays["true_temporal"] = avg(true_ut)
+    arrays["true_value"] = avg(true_uv)
+
+    arrays["true_total"] = avg(
+        true_ut+true_uv
+    )
+
+    # True temporal covariance:
+    # one latent timing sign shared over the horizon.
+    d = (
+        oracle["mu_plus"]
+        -oracle["mu_minus"]
+    ).squeeze(-1)/2
+
+    true_cov = (
+        d[:, :, None]*d[:, None, :]
+    )
+
+    mask = ~np.eye(
+        d.shape[1], dtype=bool
+    )
+
+    arrays["offdiag_covariance_mae"] = (
+        abs(
+            arrays["covariance"]
+            -true_cov
+        )[:, mask].mean(axis=1)
+    )
+
+    return arrays
+
+
+def make_group_rows(
+    variant, seed, arrays, oracle
+):
+
+    rows = []
+
+    for group in [-1]+list(range(9)):
+
+        if group == -1:
+
+            keep = np.ones(
+                len(oracle["group"]),
+                dtype=bool
+            )
+
+        else:
+
+            keep = oracle["group"] == group
+
+            assert int(keep.sum()) == 200
+
+        row = {
+            "variant": variant,
+            "seed": seed,
+            "group": group,
+            "temporal_level":
+                group//3 if group>=0 else -1,
+            "value_level":
+                group%3 if group>=0 else -1,
+            "n": int(keep.sum())
+        }
+
+        for key, value in arrays.items():
+
+            if value.ndim == 1:
+
+                row[key] = float(
+                    value[keep].mean()
+                )
+
+        row["calibration_error"] = (
+            abs(row["coverage50"]-.50)
+            +abs(row["coverage80"]-.80)
+            +abs(row["coverage95"]-.95)
+        )/3
+
+        rows.append(row)
+
+    return rows
+
+
+@torch.no_grad()
+def evaluate(variant, seed):
+
+    dst = OUT/variant/f"seed{seed}"
+
+    trained = json.loads(
+        (dst/"training_complete.json").read_text()
+    )
+
+    checkpoint = dst/"best.pt"
+
+    assert sha(checkpoint) == (
+        trained["checkpoint_sha256"]
+    )
+
+    done = dst/"result.json"
+
+    if done.exists():
+
+        previous = json.loads(
+            done.read_text()
+        )
+
+        assert previous["config"] == (
+            trained["config"]
+        )
+
+        assert previous["checkpoint_sha256"] == (
+            trained["checkpoint_sha256"]
+        )
+
+        print("SKIP EVALUATION:", variant, seed)
+
+        return
+
+    model = make_model(variant, seed)
+
+    state = torch.load(
+        checkpoint,
+        map_location=DEVICE,
+        weights_only=True
+    )
+
+    assert state["config"] == trained["config"]
+
+    model.load_state_dict(
+        state["model"], strict=True
+    )
+
+    model.eval()
+
+    r.seed_everything(81000+seed)
+
+    loader = make_loader(
+        "test", EVAL_BATCH, 81000+seed
+    )
+
+    records = {}
+
+    seen = 0
+
+    for batch in loader:
+
+        mu, var, y = forward(
+            model, batch, K_TEST
+        )
+
+        if variant in ("full", "random"):
+
+            assert mu.shape[1] == K_TEST
+
+        scores = score_batch(
+            mu, var, y
+        )
+
+        for key, value in scores.items():
+
+            records.setdefault(
+                key, []
+            ).append(value)
+
+        seen += len(y)
+
+        if seen%400 == 0:
+
+            print(
+                "EVAL PROGRESS",
+                variant, seed, seen
+            )
+
+    assert seen == 1800
+
+    arrays = {
+        k:np.concatenate(v, axis=0)
+        for k,v in records.items()
+    }
+
+    with np.load(
+        DATA/"test_oracle.npz",
+        allow_pickle=False
+    ) as z:
+
+        oracle = {
+            k:z[k] for k in z.files
+        }
+
+    arrays = add_oracle_metrics(
+        arrays, oracle
+    )
+
+    rows = make_group_rows(
+        variant, seed, arrays, oracle
+    )
+
+    write_csv(dst/"groups.csv", rows)
+
+    np.savez_compressed(
+        dst/"test_uncertainty.npz",
+        **arrays
+    )
+
+    save_json(
+        done,
+        {
+            "config": trained["config"],
+            "checkpoint_sha256":
+                trained["checkpoint_sha256"],
+            "parameters": trained["parameters"],
+            "best_epoch": trained["best_epoch"],
+            "groups": rows
+        }
+    )
+
+    print(
+        "EVALUATION COMPLETE:",
+        variant, seed,
+        json.dumps(rows[0])
+    )
+
+    del model
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    summarize()
+
+
+# ===================================================
+# Oracle reference distributions:
+# 1. Exact two-component predictive distribution.
+# 2. Moment-matched single diagonal Gaussian.
+# ===================================================
+
+@torch.no_grad()
+def evaluate_oracle():
+
+    with np.load(
+        DATA/"test_oracle.npz",
+        allow_pickle=False
+    ) as z:
+
+        oracle = {k:z[k] for k in z.files}
+
+    with np.load(
+        DATA/"test.npz",
+        allow_pickle=False
+    ) as z:
+
+        target = z["y"]
+
+    rows = []
+
+    for name in (
+        "oracle_mixture",
+        "oracle_gaussian"
+    ):
+
+        records = {}
+
+        for start in range(
+            0, len(target), EVAL_BATCH
+        ):
+
+            sl = slice(
+                start, start+EVAL_BATCH
+            )
+
+            y = torch.tensor(
+                target[sl],
+                device=DEVICE
+            )
+
+            if name == "oracle_mixture":
+
+                mu = np.stack(
+                    [
+                        oracle["mu_plus"][sl],
+                        oracle["mu_minus"][sl]
+                    ],
+                    axis=1
+                )
+
+                var = np.repeat(
+                    oracle["true_u_value"][
+                        sl, None
+                    ],
+                    2,
+                    axis=1
+                )
+
+            else:
+
+                mu = oracle["true_mean"][
+                    sl, None
+                ]
+
+                var = oracle["true_u_total"][
+                    sl, None
+                ]
+
+            result = score_batch(
+                torch.tensor(mu,device=DEVICE),
+                torch.tensor(var,device=DEVICE),
+                y
+            )
+
+            for k,v in result.items():
+
+                records.setdefault(
+                    k, []
+                ).append(v)
+
+        arrays = {
+            k:np.concatenate(v,axis=0)
+            for k,v in records.items()
+        }
+
+        arrays = add_oracle_metrics(
+            arrays, oracle
+        )
+
+        rows.extend(
+            make_group_rows(
+                name, 0, arrays, oracle
+            )
+        )
+
+    write_csv(
+        ROOT/"oracle_reference.csv",
+        rows
+    )
+
+
+# ===================================================
+# Seed-level aggregation
+# ===================================================
+
+def summarize():
+
+    results = [
+        json.loads(p.read_text())
+        for p in sorted(
+            OUT.glob("*/*/result.json")
+        )
+    ]
+
+    rows = [
+        row
+        for obj in results
+        for row in obj["groups"]
+    ]
+
+    if not rows:
+        return
+
+    summary = []
+
+    for variant in VARIANTS:
+
+        for group in [-1]+list(range(9)):
+
+            subset = [
+                x for x in rows
+                if x["variant"] == variant
+                and x["group"] == group
+            ]
+
+            if not subset:
+                continue
+
+            row = {
+                "variant": variant,
+                "group": group,
+                "temporal_level":
+                    group//3 if group>=0 else -1,
+                "value_level":
+                    group%3 if group>=0 else -1,
+                "n_seeds": len(subset)
+            }
+
+            for key in subset[0]:
+
+                if key in (
+                    "variant", "group", "seed",
+                    "temporal_level",
+                    "value_level", "n"
+                ):
+                    continue
+
+                v = np.array(
+                    [x[key] for x in subset]
+                )
+
+                row[key+"_mean"] = float(
+                    v.mean()
+                )
+
+                row[key+"_std"] = (
+                    float(v.std(ddof=1))
+                    if len(v)>1 else 0.0
+                )
+
+            summary.append(row)
+
+    # Factorial response to each true source.
+    effects = []
+
+    for obj in results:
+
+        group_rows = {
+            x["group"]:x
+            for x in obj["groups"]
+            if x["group"] >= 0
+        }
+
+        assert len(group_rows) == 9
+
+        row = {
+            "variant":
+                obj["config"]["variant"],
+            "seed":obj["config"]["seed"]
+        }
+
+        for key in (
+            "u_temporal",
+            "u_value",
+            "u_total",
+            "true_temporal",
+            "true_value",
+            "true_total"
+        ):
+
+            row[key+"_temporal_effect"] = (
+                sum(
+                    group_rows[6+j][key]
+                    -group_rows[j][key]
+                    for j in range(3)
+                )/3
+            )
+
+            row[key+"_value_effect"] = (
+                sum(
+                    group_rows[3*j+2][key]
+                    -group_rows[3*j][key]
+                    for j in range(3)
+                )/3
+            )
+
+        effects.append(row)
+
+    write_csv(ROOT/"all_groups.csv", rows)
+
+    write_csv(
+        ROOT/"paper_summary.csv",
+        summary
+    )
+
+    write_csv(
+        ROOT/"source_effects.csv",
+        effects
+    )
+
+    write_csv(
+        ROOT/"overall_summary.csv",
+        [
+            x for x in summary
+            if x["group"] == -1
+        ]
+    )
+
+    print(
+        "COMPLETED MODELS:",
+        len(results), "/20",
+        flush=True
+    )
+
+
+if __name__ == "__main__":
+
+    command = (
+        sys.argv[1]
+        if len(sys.argv)>1
+        else "all"
+    )
+
+    if command == "summary":
+
+        summarize()
+
+    elif command == "smoke":
+
+        smoke()
+
+    elif command == "train":
+
+        smoke()
+
+        for seed in SEEDS:
+
+            for variant in VARIANTS:
+
+                train(variant, seed)
+
+    elif command == "evaluate":
+
+        # Require all training runs to be complete
+        # before inspecting test outcomes.
+
+        assert all(
+            (
+                OUT/variant/f"seed{seed}"
+                /"training_complete.json"
+            ).exists()
+            for seed in SEEDS
+            for variant in VARIANTS
+        )
+
+        evaluate_oracle()
+
+        for seed in SEEDS:
+
+            for variant in VARIANTS:
+
+                evaluate(variant, seed)
+
+        summarize()
+
+    else:
+
+        raise ValueError(command)
+
+PYTHON
+
+"$PY" -m py_compile "$AMB/train_ambiguity.py"
+
+echo "========== TRAINING =========="
+
+"$PY" -u "$AMB/train_ambiguity.py" train \
+    2>&1 | tee -a "$AMB/logs/training.log"
+
+echo "========== TEST EVALUATION =========="
+
+"$PY" -u "$AMB/train_ambiguity.py" evaluate \
+    2>&1 | tee -a "$AMB/logs/evaluation.log"
+
+COUNT=$(find "$AMB/runs" -name result.json | wc -l)
+
+echo "COMPLETED: $COUNT / 20"
+
+test "$COUNT" -eq 20
+
+echo "========== OVERALL SUMMARY =========="
+
+cat "$AMB/overall_summary.csv"
+
+echo "========== GROUP SUMMARY =========="
+
+cat "$AMB/paper_summary.csv"
+
+echo "========== SOURCE EFFECTS =========="
+
+cat "$AMB/source_effects.csv"
+
+echo "========== ORACLE REFERENCE =========="
+
+cat "$AMB/oracle_reference.csv"
+
+)
