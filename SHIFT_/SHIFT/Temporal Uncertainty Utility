@@ -1,12 +1,13 @@
-
+#!/usr/bin/env bash
+# Historical experiment launcher; requires the original source and checkpoints.
 (
 set -eo pipefail
 
-export SRC="..."
-export WORK="..."
+export SRC="${SRC:?Set SRC to the required local workspace}"
+export WORK="${WORK:?Set WORK to the required local workspace}"
 
-D="$.."
-PY="$WORK/conda_envs/panda/bin/python"
+D="${SHIFT_IRREGULAR_ROOT:?Set SHIFT_IRREGULAR_ROOT to the original irregular runner directory}"
+PY="${PYTHON_BIN:-python}"
 
 export OLD="$WORK/mixture_nll_kgt1"
 export CAP="$WORK/capacity_matched_krno"
