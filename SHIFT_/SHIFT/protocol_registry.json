@@ -334,10 +334,12 @@
     "lookback": 14,
     "block": 8,
     "metric": "sMAPE across full official 8-step forecast for each series",
-    "history": "Native selected lookback not documented; 14 is only a local control setting; SHIFT manuscript states 64",
+    "history": "Native selected lookback not documented; native search candidates 8, 12, 14. Manuscript historical SHIFT claim of 64 is unverified.",
     "target": "8 future steps",
     "split": "Native chronological window split; Quarterly 5%, others 10%; paper says 10%",
-    "notes": [],
+    "notes": [
+      "For a new full-series run supply a validation-selected lookback explicitly. Native candidates: 8, 12, 14; source comment says maximum 16. The historical 64-step score cannot be certified by this archive."
+    ],
     "source": "KRNO Appendix H.3; official run_exp.py default",
     "train_stride": 2,
     "shift_profile": {
@@ -352,7 +354,6 @@
       "grad_accum": 24,
       "lr": 2e-05,
       "clip": 1,
-      "lookback": 64,
       "block": 8,
       "train_stride": 2,
       "train_samples": 1,
@@ -368,7 +369,8 @@
       "patience",
       "width",
       "kernel_hidden",
-      "strength"
+      "strength",
+      "lookback"
     ],
     "status": "reconstructed configuration; not proof of original execution"
   },
