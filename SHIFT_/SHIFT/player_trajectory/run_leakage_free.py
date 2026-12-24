@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Controlled Player Trajectory comparison with train-prefix-only normalization.
 
-This supplementary experiment uses reconstructed game-disjoint data, not a
-verified recreation of the original released split. Run on CUDA with the
-existing trajectory_fast.py and the reference KRNO implementation available.
-
-Set PROJECT (upstream/native source root), BASE (trajectory_protocol), OUT
-(fresh experiment directory), and the required dependency search paths.
-Use 'smoke' before training and 'summary' to inspect completed runs.
-"""
 import hashlib
 import importlib.util
 import json
