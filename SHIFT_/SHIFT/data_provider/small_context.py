@@ -1,10 +1,4 @@
-# MIT License
-#
-# Original work Copyright (c) 2021 THUML @ Tsinghua University
-# Modified work Copyright (c) 2025 DACElab @ University of Toronto
-#
-# This software is released under the MIT License.
-# https://opensource.org/licenses/MIT
+
 
 import darts.datasets
 import pandas as pd
