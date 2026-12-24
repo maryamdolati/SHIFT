@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Run two reviewer controls using the existing Context-head experiment.
 
-No data regeneration, source-tree edits, or overwrite of original results.
-Requires original train_ambiguity.py/stable_warp_launcher.py and CUDA env.
-Finite mixture head: uniform 8 components (same count as K_TRAIN), exact
-integration for every split. Component index is shared over the horizon.
-Hidden-context experiment: remove the explicit ambiguity/noise channel.
-The latter is a negative control, not evidence of blind source recovery.
-"""
 import argparse
 import ast
 import csv
