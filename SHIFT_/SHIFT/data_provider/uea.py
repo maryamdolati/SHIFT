@@ -1,9 +1,4 @@
-# MIT License
-#
-# Original work Copyright (c) 2021 THUML @ Tsinghua University
-#
-# This software is released under the MIT License.
-# https://opensource.org/licenses/MIT
+
 
 import os
 import numpy as np
